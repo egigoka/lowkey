@@ -13,6 +13,19 @@ public struct ControlRequest: Sendable {
             if case .page(.savePDF, _) = self { return true }
             return false
         }
+
+        public var isEval: Bool {
+            if case .page(.eval, _) = self { return true }
+            return false
+        }
+
+        public var launchesApp: Bool {
+            switch self {
+            case .window(let action): return action != .hide
+            case .page(.openBackground, _), .page(.goto, _): return true
+            case .page, .click, .upload: return false
+            }
+        }
     }
     public static let maximumFileSize = 8 * 1024 * 1024
     public let command: Command
@@ -23,12 +36,20 @@ public struct ControlRequest: Sendable {
         alias = arguments[0]
         if let verb = PageCommand(rawValue: arguments[1]) {
             let args = Array(arguments.dropFirst(2))
-            guard args.allSatisfy({ $0.utf8.count <= 16384 && !$0.utf8.contains(0) }) else { return nil }
+            let maxArgBytes = verb == .eval ? 256 * 1024 : 16384
+            guard args.allSatisfy({ $0.utf8.count <= maxArgBytes && !$0.utf8.contains(0) }) else { return nil }
             switch verb {
             case .savePDF: guard args.count == 1, args[0].hasPrefix("/"), args[0].lowercased().hasSuffix(".pdf") else { return nil }
             case .inspect, .status: guard args.isEmpty || args == ["--json"] else { return nil }
             case .wait: guard args.isEmpty || (args.count == 1 && !args[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) else { return nil }
             case .fill, .select: guard args.count == 2 && !args[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            case .openBackground, .url, .reload: guard args.isEmpty else { return nil }
+            case .goto:
+                guard args.count == 1, let parsed = URL(string: args[0]),
+                      let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                      parsed.host != nil else { return nil }
+            case .eval:
+                guard args.count == 1, !args[0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             }
             command = .page(verb, args)
         } else if arguments.count == 3, arguments[1] == "click" {
@@ -72,7 +93,7 @@ public struct ControlRequest: Sendable {
     public init?(payload: Data) {
         // The wire format remains verb-first for existing v1 clients. Uploads carry bytes, never paths.
         if payload.starts(with: "page ".utf8) {
-            guard payload.count <= 210_000, let args = try? JSONDecoder().decode([String].self, from: payload.dropFirst(5)),
+            guard payload.count <= 300_000, let args = try? JSONDecoder().decode([String].self, from: payload.dropFirst(5)),
                   args.count >= 2, PageCommand(rawValue: args[1]) != nil else { return nil }
             self.init(args)
             return
@@ -97,6 +118,7 @@ public struct ControlRequest: Sendable {
             var args = text.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             guard args.count >= 2 else { return nil }
             args.swapAt(0, 1)
+            guard PageCommand(rawValue: args[1]) == nil else { return nil }
             self.init(args)
         }
     }

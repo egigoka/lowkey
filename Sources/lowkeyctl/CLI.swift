@@ -3,8 +3,8 @@ import BobukCore
 import LowkeyCore
 
 @main struct CLI {
-    static let pageUsage = "\n       lowkeyctl <site-alias> <inspect|status> [--json]\n       lowkeyctl <site-alias> wait [label] [--timeout seconds]\n       lowkeyctl <site-alias> <fill|select> <label> <value>\n       lowkeyctl <site-alias> save-pdf <file.pdf>"
-    static let usage = "Usage: lowkeyctl <site-alias> <toggle|open|hide|rewind>\n       lowkeyctl <site-alias> click \"<button or link label>\"\n       lowkeyctl <site-alias> upload <file> [--field \"<field label>\"]" + pageUsage
+    static let pageUsage = "\n       lowkeyctl <site-alias|default> open --background | open-bg | reload | url\n       lowkeyctl <site-alias|default> goto <http(s)://url>\n       lowkeyctl <site-alias|default> eval <javascript|->\n       lowkeyctl <site-alias|default> <inspect|status> [--json]\n       lowkeyctl <site-alias|default> wait [label] [--timeout seconds]\n       lowkeyctl <site-alias|default> <fill|select> <label> <value>\n       lowkeyctl <site-alias|default> save-pdf <file.pdf>"
+    static let usage = "Usage: lowkeyctl <site-alias|default> <toggle|open|hide|rewind>\n       lowkeyctl <site-alias|default> click \"<button or link label>\"\n       lowkeyctl <site-alias|default> upload <file> [--field \"<field label>\"]" + pageUsage
 
     static func readUpload(_ path: String, alias: String, field: String?) -> ControlRequest {
         guard Site.isValidAlias(alias) else { fail(usage, code: 64) }
@@ -33,6 +33,14 @@ import LowkeyCore
             guard i + 2 == args.count, let n = Int(args[i+1]), (1...300).contains(n) else { fail(usage, code: 64) }
             args.removeLast(2); waitSeconds = n
         }
+        if args.count == 3, args[1] == "open", args[2] == "--background" || args[2] == "-bg" {
+            args = [args[0], "open-bg"]
+        }
+        if args.count == 3, args[1] == "eval", args[2] == "-" || args[2] == "--stdin" {
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard let script = String(data: data, encoding: .utf8) else { fail("invalid utf-8 on stdin", code: 64) }
+            args[2] = script
+        }
         if args.count == 3, args[1] == "save-pdf" {
             args[2] = URL(fileURLWithPath: (args[2] as NSString).expandingTildeInPath).standardizedFileURL.path
         }
@@ -55,10 +63,12 @@ import LowkeyCore
             $0.bundleURL?.resolvingSymlinksInPath().path == app.path
         }) { target = running } else {
             if request.command == .window(.hide) { return }
-            switch request.command {
-            case .page(.status, let params): print(WindowStatus(alias: request.alias).output(json: params == ["--json"])); return
-            case .page, .click, .upload: fail("window not open: \(request.alias)")
-            case .window: break
+            if case .page(.status, let params) = request.command {
+                print(WindowStatus(alias: request.alias).output(json: params == ["--json"]))
+                return
+            }
+            if !request.command.launchesApp {
+                fail("window not open: \(request.alias)")
             }
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
@@ -75,7 +85,7 @@ import LowkeyCore
         func send() -> String {
             // Retry discovery, never the command: a timed-out toggle may already have run.
             switch MessagePortClient.send(request.payload, to: name, messageID: 1, sendTimeout: 1,
-                                          timeout: request.command.isPDFExport ? 65 : 5) {
+                                          timeout: request.command.isPDFExport ? 65 : request.command.isEval ? 35 : 5) {
             case .success(let bytes): return String(decoding: bytes, as: UTF8.self)
             case .failure: fail("no reply from lowkey")
             }
@@ -88,7 +98,7 @@ import LowkeyCore
                 reply = send()
             }
         }
-        if reply.hasPrefix("PDF export failed:") { fail(reply) }
+        if reply.hasPrefix("PDF export failed:") || reply.hasPrefix("eval failed:") { fail(reply) }
         if reply.hasPrefix("output:") { print(reply.dropFirst(7)); return }
         switch reply {
         case "ok": break

@@ -2,7 +2,10 @@ import WebKit
 import LowkeyCore
 
 @MainActor enum PageControls {
-    static func run(_ command: PageCommand, args: [String], view: WKWebView, site: URL) async -> String {
+    static func run(_ command: PageCommand, args: [String], view: WKWebView, site: URL?) async -> String {
+        if command == .eval {
+            return await eval(args.first ?? "", view: view)
+        }
         if command == .savePDF {
             let readiness = await run(.wait, args: [], view: view, site: site)
             guard readiness == "ok" else { return readiness == "pending" ? "page loading" : readiness }
@@ -13,13 +16,47 @@ import LowkeyCore
             } catch { return "PDF export failed: \(error.localizedDescription)" }
         }
         do {
-            let result = try await view.callAsyncJavaScript(script, arguments: ["cmd": command.rawValue, "args": args, "site": site.absoluteString], in: nil, contentWorld: .defaultClient)
+            let result = try await view.callAsyncJavaScript(script, arguments: ["cmd": command.rawValue, "args": args, "site": site?.absoluteString ?? ""], in: nil, contentWorld: .defaultClient)
             return result as? String ?? "page unavailable"
         } catch { return "page unavailable" }
     }
 
+    static func eval(_ code: String, view: WKWebView) async -> String {
+        do {
+            let value = try await view.evaluateJavaScript(code)
+            return "output:" + formatEvalResult(value)
+        } catch {
+            let ns = error as NSError
+            if ns.domain == WKError.errorDomain && ns.code == WKError.javaScriptResultTypeIsUnsupported.rawValue {
+                return "output:"
+            }
+            if let message = ns.userInfo["WKJavaScriptExceptionMessage"] as? String, !message.isEmpty {
+                return "eval failed: \(message)"
+            }
+            return "eval failed: \(error.localizedDescription)"
+        }
+    }
+
+    private static func formatEvalResult(_ value: Any?) -> String {
+        guard let value, !(value is NSNull) else { return "" }
+        if let string = value as? String { return string }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return number.boolValue ? "true" : "false"
+            }
+            return number.stringValue
+        }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value),
+           let json = String(data: data, encoding: .utf8) {
+            return json
+        }
+        return String(describing: value)
+    }
+
     private static let script = #"""
-    if (!['http:', 'https:'].includes(location.protocol) || location.origin !== new URL(site).origin) return 'wrong site origin';
+    if (!['http:', 'https:'].includes(location.protocol)) return 'wrong site origin';
+    if (site && location.origin !== new URL(site).origin) return 'wrong site origin';
     if (document.readyState === 'loading') return cmd === 'wait' ? 'pending' : 'page loading';
     if (cmd === 'wait' && !args.length) return 'ok';
     const norm = s => (s || '').trim().replace(/\s+/gu, ' ');

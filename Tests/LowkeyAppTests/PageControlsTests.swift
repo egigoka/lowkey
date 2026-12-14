@@ -31,4 +31,42 @@ import LowkeyCore
         #expect(await run(.fill, ["Comment", "other"]) == "ambiguous label")
         #expect(await PageControls.run(.inspect, args: [], view: view, site: URL(string: "https://another.invalid")!) == "wrong site origin")
     }
+
+    @Test func evalAndBackgroundHandleDoNotRaiseWindow() async throws {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 480, height: 300), configuration: config)
+        let url = URL(string: "https://demo.invalid")!
+        view.loadSimulatedRequest(URLRequest(url: url), responseHTML: """
+        <title>OLX Demo</title><a href="/d/obyavlenie/test-ID123.html">Item</a>
+        """)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while view.isLoading && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(await PageControls.eval("document.title", view: view) == "output:OLX Demo")
+        #expect(await PageControls.eval("1 + 2", view: view) == "output:3")
+        #expect(await PageControls.eval("true", view: view) == "output:true")
+        #expect(await PageControls.eval("window.scrollTo(0, 10); void 0;", view: view) == "output:")
+        let jsonRes = await PageControls.eval("(function(){ return JSON.stringify({ n: document.querySelectorAll('a').length }); })()", view: view)
+        #expect(jsonRes == #"output:{"n":1}"#)
+        let errRes = await PageControls.eval("throw new Error('boom')", view: view)
+        #expect(errRes.hasPrefix("eval failed:"))
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("lowkey-bg-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = Store(configURL: tmp)
+        let site = Site(alias: "olx", startURL: "https://demo.invalid")
+        store.update(Config(sites: [site]))
+        let app = AppController(store: store)
+        let openReply = await app.handle(try #require(ControlRequest(["olx", "open-bg"])))
+        #expect(openReply == "ok")
+        let window = try #require(app.siteWindows[site.id]?.window)
+        #expect(window.isVisible == false)
+        window.close()
+
+        let defaultGoto = await app.handle(try #require(ControlRequest(["default", "goto", "https://demo.invalid"])))
+        #expect(defaultGoto == "ok")
+        let defaultWindow = try #require(app.ordinaryWindows.first?.window)
+        #expect(defaultWindow.isVisible == false)
+        defaultWindow.close()
+    }
 }

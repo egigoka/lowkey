@@ -129,32 +129,75 @@ import WebKit
     /// Unlike a URL open, the CLI request hasn't activated lowkey. Reply only after
     /// ordering the window so the caller may request activation without raising a stale key window.
     func handle(_ request: ControlRequest) async -> String {
-        guard let site = store.config.site(alias: request.alias) else { return "unknown site" }
+        let savedSite = store.config.site(alias: request.alias)
+        let isDefault = savedSite == nil && request.alias.lowercased() == "default"
+        guard savedSite != nil || isDefault else { return "unknown site" }
+        let existingBrowser: BrowserWindowController? = savedSite.flatMap { siteWindows[$0.id] } ?? (isDefault ? ordinaryWindows.first : nil)
         switch request.command {
         case .page(.status, let args):
-            let browser = siteWindows[site.id], window = browser?.window
-            let status = WindowStatus(alias: site.alias, open: window != nil, visible: window?.isVisible == true,
+            let window = existingBrowser?.window
+            let status = WindowStatus(alias: savedSite?.alias ?? "default", open: window != nil, visible: window?.isVisible == true,
                                       minimized: window?.isMiniaturized == true, focused: NSApp.isActive && window?.isKeyWindow == true,
-                                      loading: browser?.webView.isLoading == true)
+                                      loading: existingBrowser?.webView.isLoading == true)
             return "output:" + status.output(json: args == ["--json"])
+        case .page(.openBackground, _):
+            if let site = savedSite {
+                guard openSiteBackground(site) != nil else { return "cannot open site" }
+            } else if ordinaryWindows.isEmpty {
+                _ = openOrdinaryBackground(URL(string: "about:blank")!)
+            }
+            return "ok"
+        case .page(.goto, let args):
+            guard let raw = args.first, let targetURL = URL(string: raw) else { return "invalid" }
+            if let site = savedSite {
+                guard openSiteBackground(site, url: targetURL) != nil else { return "cannot open site" }
+            } else {
+                _ = openOrdinaryBackground(targetURL)
+            }
+            return "ok"
+        case .page(.url, _):
+            guard let browser = existingBrowser else { return "window not open" }
+            return "output:" + (browser.webView.url?.absoluteString ?? "")
+        case .page(.reload, _):
+            guard let browser = existingBrowser else { return "window not open" }
+            browser.reloadPage()
+            return "ok"
+        case .page(.eval, let args):
+            guard let browser = existingBrowser, let code = args.first else { return "window not open" }
+            return await PageControls.eval(code, view: browser.webView)
         case .page(let command, let args):
-            guard let browser = siteWindows[site.id], let url = site.url else { return "window not open" }
+            guard let browser = existingBrowser else { return "window not open" }
+            let siteURL: URL?
+            if let site = savedSite {
+                guard let url = site.url else { return "window not open" }
+                siteURL = url
+            } else {
+                siteURL = nil
+            }
             if command == .wait && browser.pendingDocument { return "pending" }
-            return await PageControls.run(command, args: args, view: browser.webView, site: url)
+            return await PageControls.run(command, args: args, view: browser.webView, site: siteURL)
         case .click(let label):
-            guard let browser = siteWindows[site.id], let url = site.url else { return "window not open" }
+            guard let browser = existingBrowser, let url = savedSite?.url ?? browser.webView.url else { return "window not open" }
             guard !browser.webView.isLoading else { return "page loading" }
             return await PageClick.perform(in: browser.webView, startURL: url, label: label)
         case .upload(let name, let bytes, let field):
-            guard let browser = siteWindows[site.id], let url = site.url else { return "window not open" }
+            guard let browser = existingBrowser, let url = savedSite?.url ?? browser.webView.url else { return "window not open" }
             guard !browser.webView.isLoading else { return "page loading" }
             return await PageUpload.attach(in: browser.webView, startURL: url, name: name, bytes: bytes, field: field)
         case .window(let command):
-            run(command, on: site, beforeActivation: nil)
-            if command == .hide { return "ok" }
+            if let site = savedSite {
+                run(command, on: site, beforeActivation: nil)
+                if command == .hide { return "ok" }
+                guard let window = siteWindows[site.id]?.window else { return "cannot open site" }
+                return window.isVisible && !window.isMiniaturized ? "focus" : "ok"
+            } else {
+                guard let browser = ordinaryWindows.first else { return command == .hide ? "ok" : "window not open" }
+                browser.perform(command, beforeActivation: nil)
+                if command == .hide { return "ok" }
+                guard let window = browser.window else { return "window not open" }
+                return window.isVisible && !window.isMiniaturized ? "focus" : "ok"
+            }
         }
-        guard let window = siteWindows[site.id]?.window else { return "cannot open site" }
-        return window.isVisible && !window.isMiniaturized ? "focus" : "ok"
     }
 
     private func run(_ command: SiteCommand, on site: Site, beforeActivation: ToggleWindowOrder?) {
@@ -205,11 +248,39 @@ import WebKit
         return controller
     }
 
+    /// Open or reuse a saved site's window in the background without showing or activating lowkey.
+    @discardableResult func openSiteBackground(_ site: Site, url overrideURL: URL? = nil) -> BrowserWindowController? {
+        if let controller = siteWindows[site.id] {
+            if let overrideURL { controller.loadInCurrentProfile(overrideURL) }
+            return controller
+        }
+        guard let url = site.url else { return nil }
+        let controller = BrowserWindowController(kind: .saved(site.id), startURL: url,
+                                                 dataStore: WKWebsiteDataStore(forIdentifier: site.id), app: self)
+        siteWindows[site.id] = controller
+        controller.updateCloseGlyph(commandHeld: commandHeld)
+        if let overrideURL { controller.loadInCurrentProfile(overrideURL) }
+        else { controller.load(url) }
+        return controller
+    }
+
     func openOrdinary(_ url: URL, near window: NSWindow? = nil) {
         let controller = BrowserWindowController(kind: .ordinary, startURL: url, dataStore: .default(), app: self)
         ordinaryWindows.append(controller)
         controller.load(url)
         controller.show()
+    }
+
+    /// Open or reuse an ordinary (default-profile) window in the background without showing or activating lowkey.
+    @discardableResult func openOrdinaryBackground(_ url: URL) -> BrowserWindowController {
+        if let existing = ordinaryWindows.first {
+            existing.loadInCurrentProfile(url)
+            return existing
+        }
+        let controller = BrowserWindowController(kind: .ordinary, startURL: url, dataStore: .default(), app: self)
+        ordinaryWindows.append(controller)
+        controller.loadInCurrentProfile(url)
+        return controller
     }
 
     func windowDidClose(_ controller: WebWindowController) {
