@@ -1,0 +1,117 @@
+name: Sync upstream and build patched release
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Rebuild and replace existing patched release asset"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: macos-26
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve latest upstream release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/bobuk-io/lowkey/releases/latest --jq .tag_name)
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=v${version}-patched" >> "$GITHUB_OUTPUT"
+
+      - name: Sync with upstream
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/bobuk-io/lowkey.git
+          git fetch --tags upstream
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --no-edit upstream/main
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check if patched release exists
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          force_rebuild="${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild }}"
+          if gh release view "${{ steps.latest.outputs.release_tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            if [ "$force_rebuild" = "true" ]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run tests
+        if: steps.sync.outputs.merged == 'true' || steps.existing.outputs.should_build == 'true'
+        run: swift test
+
+      - name: Push synced main
+        if: steps.sync.outputs.merged == 'true'
+        run: git push origin HEAD:main
+
+      - name: Build universal patched app
+        if: steps.existing.outputs.should_build == 'true'
+        run: |
+          ARCHES="arm64 x86_64" SIGNING_MODE=adhoc PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" Scripts/package_app.sh release
+          codesign --verify --deep --strict --verbose=2 build/lowkey.app
+          mkdir -p dist
+          zip_name="lowkey-${{ steps.latest.outputs.version }}-patched-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/lowkey.app "dist/${zip_name}"
+          (cd dist && shasum -a 256 "${zip_name}" | tee SHA256SUMS.txt)
+
+      - name: Publish patched release
+        if: steps.existing.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip_name="lowkey-${{ steps.latest.outputs.version }}-patched-universal.zip"
+          notes="Patched lowkey ${{ steps.latest.outputs.tag }} with background scripting support (\`open-bg\`/\`open --background\`, \`goto\`, \`eval\`, \`url\`, \`reload\`, and \`default\` profile in \`lowkeyctl\`). Built on GitHub Actions with ad-hoc signing."
+          if [ "${{ steps.existing.outputs.exists }}" = "true" ]; then
+            gh release upload "${{ steps.latest.outputs.release_tag }}" \
+              "dist/${zip_name}" \
+              dist/SHA256SUMS.txt \
+              --repo "${{ github.repository }}" \
+              --clobber
+            gh release edit "${{ steps.latest.outputs.release_tag }}" \
+              --repo "${{ github.repository }}" \
+              --title "lowkey ${{ steps.latest.outputs.tag }} patched" \
+              --notes "$notes"
+          else
+            gh release create "${{ steps.latest.outputs.release_tag }}" \
+              "dist/${zip_name}" \
+              dist/SHA256SUMS.txt \
+              --repo "${{ github.repository }}" \
+              --title "lowkey ${{ steps.latest.outputs.tag }} patched" \
+              --notes "$notes"
+          fi
